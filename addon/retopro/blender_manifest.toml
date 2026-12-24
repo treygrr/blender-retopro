@@ -1,0 +1,22 @@
+schema_version = "1.0.0"
+
+id = "retopro"
+version = "0.1.0"
+name = "RetoPro"
+tagline = "Guided quad retopology with unwrapping and map baking"
+maintainer = "RetoPro Developers"
+type = "add-on"
+tags = ["Mesh", "UV", "Bake"]
+blender_version_min = "5.3.0"
+# The licence of the whole. The licences of the code inside the engine are in THIRD_PARTY_NOTICES.txt.
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 RetoPro Developers", "2020-2026 Jeremy HU", "2016-2026 Arseny Kapoulkine"]
+
+# tools/build_extension.py narrows this list to the platform of the engine that it packs.
+platforms = ["macos-arm64", "macos-x64", "windows-x64", "linux-x64"]
+
+[permissions]
+files = "Exchange temporary meshes with the engine, save baked maps"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", ".*", "/*.zip", "*.blend[1-9]", "/tests/"]

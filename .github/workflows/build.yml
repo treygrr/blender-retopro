@@ -1,0 +1,300 @@
+# Builds both engines (retopro-engine, the organic core, and retopro-engine-hard, the hard-surface core) for macOS,
+# Windows and Linux, tests them, and packs one installable zip per system plus the matching source archive.
+# docs/BUILDING.md explains the jobs. A tag v<version> also makes a draft release; nothing is published by itself.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # --- build: both engines and both core drivers, then the smoke test on the machine that built them ------------------
+  macos:
+    name: Build macOS (universal)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          tools/build-engine.sh build --universal --build-dir out
+          tools/build-engine.sh build --universal --build-dir out --target driver
+      - name: Smoke test
+        run: python3 .github/scripts/smoke_test.py out --universal --arch arm64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engines-macos
+          path: |
+            out/retopro-engine
+            out/retopro-engine-hard
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drivers-macos
+          path: |
+            out/core_driver
+            out/core_driver-hard
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Keep line endings as they are in the repository
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # cmd, because vcvars64.bat puts Visual C++ into the environment of the shell that calls it. Git's bash by its
+      # full path, because plain "bash" may be the one of the Windows Subsystem for Linux.
+      - name: Build and smoke test
+        shell: cmd
+        run: |
+          set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
+          for /f "usebackq delims=" %%i in (`vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          "%ProgramFiles%\Git\bin\bash.exe" tools/build-engine.sh build --build-dir out
+          if errorlevel 1 exit /b 1
+          "%ProgramFiles%\Git\bin\bash.exe" tools/build-engine.sh build --build-dir out --target driver
+          if errorlevel 1 exit /b 1
+          python .github\scripts\smoke_test.py out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engines-windows-x64
+          path: |
+            out/retopro-engine.exe
+            out/retopro-engine-hard.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drivers-windows-x64
+          path: |
+            out/core_driver.exe
+            out/core_driver-hard.exe
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux
+    runs-on: ubuntu-24.04
+    # AlmaLinux 8 with GCC 14: programs built here need glibc 2.28, like Blender itself.
+    container: quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1
+    timeout-minutes: 45
+    env:
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Python 3.12 of the image
+        run: echo /opt/python/cp312-cp312/bin >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          tools/build-engine.sh build --build-dir out
+          tools/build-engine.sh build --build-dir out --target driver
+      - name: Smoke test
+        run: python3 .github/scripts/smoke_test.py out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engines-linux-x64
+          path: |
+            out/retopro-engine
+            out/retopro-engine-hard
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: drivers-linux-x64
+          path: |
+            out/core_driver
+            out/core_driver-hard
+          if-no-files-found: error
+
+  # --- test: the acceptance suites of tests/engine that need no Blender, per system and core --------------------------
+  acceptance:
+    name: Acceptance ${{ matrix.system }}, ${{ matrix.core }} core
+    needs: [macos, windows, linux]
+    # Also when one system did not build: the others are still worth testing, and its own two jobs then fail here.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [macOS arm64, macOS Intel, Windows, Linux]
+        core: [organic, hard]
+        include:
+          - { system: macOS arm64, runner: macos-15, artifact: macos }
+          - { system: macOS Intel, runner: macos-15-intel, artifact: macos }
+          - { system: Windows, runner: windows-2022, artifact: windows-x64, exe: .exe }
+          - { system: Linux, runner: ubuntu-24.04, artifact: linux-x64 }
+          - { core: organic, suffix: "", driver_tests: tests/engine/test_core_guides.py }
+          - { core: hard, suffix: -hard, driver_tests: tests/engine/hard/test_core_guides.py }
+    env:
+      RETOPRO_TEST_CORE: ${{ matrix.core }}
+      RETOPRO_TEST_ENGINE: ${{ github.workspace }}/engines/retopro-engine${{ matrix.suffix }}${{ matrix.exe }}
+      RETOPRO_TEST_DRIVER: ${{ github.workspace }}/engines/core_driver${{ matrix.suffix }}${{ matrix.exe }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "numpy==2.*"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "*-${{ matrix.artifact }}"
+          merge-multiple: true
+          path: engines
+      - name: Smoke test (another machine than the one that built)
+        run: |
+          chmod +x engines/*
+          python .github/scripts/smoke_test.py engines
+      - name: Wrapper tests
+        run: python tests/engine/test_cli.py
+      - name: Core tests
+        if: ${{ !cancelled() }}
+        run: python ${{ matrix.driver_tests }}
+      - name: Whole-engine tests
+        if: ${{ !cancelled() }}
+        run: python tests/engine/test_acceptance.py
+      - name: Further tests of the hard-surface engine
+        if: ${{ !cancelled() && matrix.core == 'hard' }}
+        env:
+          PYTHONPATH: tests
+        run: |
+          status=0
+          for file in tests/engine/hard/test_*.py; do      # test_core_guides.py ran above, with the driver
+            [ "$file" = "${{ matrix.driver_tests }}" ] || python "$file" || status=1
+          done
+          exit "$status"
+
+  # --- test: the addon and the contract in a real Blender, on Linux with the Linux engines ----------------------------
+  addon:
+    name: Addon and contract in Blender (Linux)
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: engines-linux-x64
+          path: addon/retopro/bin/linux-x64
+      - run: chmod +x addon/retopro/bin/linux-x64/*
+      - uses: ./.github/actions/blender
+      - name: Unit and addon tests
+        run: tools/run-tests.sh unit addon
+      - name: Contract tests, both engines
+        if: ${{ !cancelled() }}
+        run: tools/run-tests.sh engine/test_contract_spec
+      # The acceptance job runs this file too, but in plain Python, where the tests with the gear and the bracket are
+      # skipped: tests/stress/hard_surface.py builds these parts and needs Blender's mathutils.
+      - name: Sharp edges of the hard-surface engine
+        if: ${{ !cancelled() }}
+        run: tools/run-tests.sh engine/hard/test_hard_edges --core hard
+      - name: The whole wizard, and the installed zip
+        if: ${{ !cancelled() }}
+        run: tools/run-tests.sh e2e
+
+  # --- package: one zip per system, each with both engines, and the source that they were built from ------------------
+  package:
+    name: Package
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: engines-*
+          path: engines
+      - uses: ./.github/actions/blender
+      - name: Zips, validated by Blender
+        run: |
+          python3 tools/build_extension.py --platform macos --engine engines/engines-macos/retopro-engine --out dist
+          python3 tools/build_extension.py --platform windows-x64 \
+            --engine engines/engines-windows-x64/retopro-engine.exe --out dist
+          python3 tools/build_extension.py --platform linux-x64 \
+            --engine engines/engines-linux-x64/retopro-engine --out dist
+      - name: Install the Linux zip and start both engines
+        run: python3 .github/scripts/check_package.py dist/retopro-*-linux-x64.zip
+      # The notices promise the source of what is inside the engines, Eigen included (MPL-2.0).
+      - name: Matching source archive
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' addon/retopro/blender_manifest.toml)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but blender_manifest.toml says version $version"
+            exit 1
+          fi
+          # .gitattributes leaves out the study's leftovers and the files that only steer Claude Code.
+          git archive --format=tar.gz --prefix="retopro-$version-source/" -o "dist/retopro-$version-source.tar.gz" HEAD
+          # Logs and reports like to hold paths of the machine that wrote them, with the account's name.
+          mkdir source
+          tar -xzf "dist/retopro-$version-source.tar.gz" -C source
+          if grep -rInE --exclude-dir=third_party '(/Users|/home)/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\' source; then
+            echo "::error::Private paths in the source archive, see the lines above"
+            exit 1
+          fi
+          tar -tzf "dist/retopro-$version-source.tar.gz" > files.txt
+          if grep -E "^retopro-$version-source/(\.claude|CLAUDE\.md|prototypes)(/|\$)" files.txt; then
+            echo "::error::.gitattributes should keep these files out of the source archive"
+            exit 1
+          fi
+          for file in engine/third_party/eigen/Eigen/Dense engine/third_party/eigen/COPYING.MPL2 \
+                      engine/third_party/onetbb/LICENSE.txt engine/third_party/meshoptimizer/src/simplifier.cpp \
+                      engine/cli/main.cpp engine/src/AutoRemesher/autoremesher.cpp \
+                      engine/hard/src/AutoRemesher/autoremesher.cpp tools/build-engine.sh LICENSE; do
+            grep -qxF "retopro-$version-source/$file" files.txt || { echo "::error::$file is missing"; exit 1; }
+          done
+          cd dist
+          sha256sum -- *.zip *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: retopro-packages
+          path: dist/*
+          if-no-files-found: error
+
+  # --- a tag v<version>: a draft release that the owner looks at and publishes by hand --------------------------------
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [acceptance, addon, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: retopro-packages
+          path: dist
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "RetoPro ${GITHUB_REF_NAME#v}" \
+            --notes "Not tried by hand on Windows, Linux or Intel Macs unless stated otherwise here."

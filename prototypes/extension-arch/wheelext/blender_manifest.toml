@@ -1,0 +1,11 @@
+schema_version = "1.0.0"
+id = "retopro_wheeltest"
+version = "0.1.0"
+name = "RetoPro Wheel Test"
+tagline = "Wheel packaging test"
+maintainer = "RetoPro Developers"
+type = "add-on"
+blender_version_min = "5.3.0"
+license = ["SPDX:GPL-3.0-or-later"]
+platforms = ["macos-arm64", "windows-x64"]
+wheels = ["./wheels/retopro_core-0.1.0-py3-none-macosx_13_0_arm64.whl"]

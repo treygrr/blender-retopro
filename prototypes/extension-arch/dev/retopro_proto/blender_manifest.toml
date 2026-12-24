@@ -1,0 +1,21 @@
+schema_version = "1.0.0"
+
+id = "retopro_proto"
+version = "0.1.0"
+name = "RetoPro Prototype"
+tagline = "Guided quad retopology with normal and height baking"
+maintainer = "RetoPro Developers"
+type = "add-on"
+tags = ["Mesh", "Bake"]
+
+blender_version_min = "5.3.0"
+platforms = ["macos-arm64"]
+
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 RetoPro Developers"]
+
+[permissions]
+files = "Exchange temporary meshes with the engine and save baked maps"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "/.git/", "/*.zip", ".DS_Store", "/tests/"]

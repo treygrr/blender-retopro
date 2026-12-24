@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT
+// Made by core.cmake: which core sources this program was built from. Read by tests/run.py, never by the program.
+#if defined(_MSC_VER)
+#pragma comment(linker, "/include:retopro_core_sources")
+#define RETOPRO_KEEP
+#elif defined(__has_attribute)
+#if __has_attribute(retain)
+#define RETOPRO_KEEP __attribute__((used, retain))   // retain: --gc-sections of the Linux linkers
+#endif
+#endif
+#ifndef RETOPRO_KEEP
+#define RETOPRO_KEEP __attribute__((used))
+#endif
+
+extern "C" {
+extern const char retopro_core_sources[];     // const alone would make it local to this file
+RETOPRO_KEEP const char retopro_core_sources[] = "retopro-core-sources:@RETOPRO_CORE_STAMP@";
+}

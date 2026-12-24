@@ -1,0 +1,9 @@
+engine/build/
+addon/retopro/bin/
+dist/
+tests/out/
+__pycache__/
+.DS_Store
+
+# Run logs of the feasibility study: they hold absolute paths of the machine they ran on
+prototypes/quad-split/out/

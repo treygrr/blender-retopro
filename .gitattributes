@@ -1,0 +1,5 @@
+# Left out of "git archive", and so of the source archive of a release and of the ones that GitHub makes for a tag.
+# They are not source of the package. They stay in the repository itself.
+/.claude export-ignore
+/CLAUDE.md export-ignore
+/prototypes export-ignore

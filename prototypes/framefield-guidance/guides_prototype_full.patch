@@ -1,0 +1,1094 @@
+diff -ruN base/src/AutoRemesher/autoremesher.cpp proto/src/AutoRemesher/autoremesher.cpp
+--- base/src/AutoRemesher/autoremesher.cpp	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/autoremesher.cpp	2026-12-23 15:36:45
+@@ -307,6 +307,7 @@
+     double adaptivity,
+     double sharpEdgeDegrees,
+     double smoothNormalDegrees,
++    const GuideSettings* guideSettings,
+     size_t islandIndex,
+     DecimationStats* decimationStats,
+     std::atomic<long long>* adaptiveFieldTimeUs,
+@@ -449,6 +450,21 @@
+             }
+         }
+     }
++    if (nullptr != guideSettings && guideSettings->sizing && !vertices.empty()) {
++        if (vertexTargetLengths.empty())
++            vertexTargetLengths.assign(vertices.size(), voxelSize);
++        for (size_t v = 0; v < vertices.size(); ++v)
++            vertexTargetLengths[v] *= guideSettings->sizing(vertices[v]);
++        double area = 0.0, density = 0.0;
++        for (const auto& t : triangles) {
++            const double a = Vector3::area(vertices[t[0]], vertices[t[1]], vertices[t[2]]), l = (vertexTargetLengths[t[0]] + vertexTargetLengths[t[1]] + vertexTargetLengths[t[2]]) / 3.0;
++            area += a;
++            density += a * voxelSize * voxelSize / (l * l);
++        }
++        const double shift = std::sqrt(density / std::max(area, 1e-300));
++        for (double& l : vertexTargetLengths)
++            l *= shift;
++    }
+     if (nullptr != adaptiveFieldTimeUs) {
+         *adaptiveFieldTimeUs += std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::high_resolution_clock::now() - t_fieldStart)
+@@ -599,6 +615,10 @@
+         double anisotropy;
+         double sharpEdgeDegrees;
+         double smoothNormalDegrees;
++        const std::vector<GuideStroke>* guides = nullptr;
++        const GuideSettings* guideSettings = nullptr;
++        EdgeSet hardEdges;
++        std::vector<std::pair<Vector3, Vector3>> heldCurves;
+     };
+ 
+     if (nullptr != m_progressHandler)
+@@ -632,6 +652,8 @@
+                 context.anisotropy = m_anisotropy;
+                 context.sharpEdgeDegrees = m_sharpEdgeDegrees;
+                 context.smoothNormalDegrees = m_smoothNormalDegrees;
++                context.guides = &m_guides;
++                context.guideSettings = &m_guideSettings;
+             }
+         });
+     auto t_buildEnd = std::chrono::high_resolution_clock::now();
+@@ -684,12 +706,18 @@
+                         0.0f, islandResampleEnd, -1.0f);
+ 
+                     auto t0 = std::chrono::high_resolution_clock::now();
+-                    resample(ctx.vertices, ctx.triangles, ctx.voxelSize, ctx.adaptivity, ctx.sharpEdgeDegrees, ctx.smoothNormalDegrees, i, m_decimationStats,
++                    resample(ctx.vertices, ctx.triangles, ctx.voxelSize, ctx.adaptivity, ctx.sharpEdgeDegrees, ctx.smoothNormalDegrees, ctx.guideSettings, i, m_decimationStats,
+                         m_adaptiveFieldTime, &isotropicProgress,
+                         &(*m_decimatedIslandVertices)[i], &(*m_decimatedIslandTriangles)[i]);
+                     auto t1 = std::chrono::high_resolution_clock::now();
+                     *m_resampleTime += std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+ 
++                    if (2 == ctx.guideSettings->loopMode) {
++                        ctx.hardEdges = embedLoops(&ctx.vertices, ctx.triangles, *ctx.guides);
++                        if (ctx.guideSettings->curveSmoothing)
++                            for (const auto& edge : ctx.hardEdges)
++                                ctx.heldCurves.push_back({ ctx.vertices[edge.first], ctx.vertices[edge.second] });
++                    }
+                     (*m_islandVertices)[i] = ctx.vertices;
+                     (*m_islandTriangles)[i] = ctx.triangles;
+ 
+@@ -814,6 +842,8 @@
+                 thread.parameterizer->setGradientAdaptivity(thread.island->adaptivity);
+                 thread.parameterizer->setAnisotropy(thread.island->anisotropy);
+                 thread.parameterizer->setSharpEdgeDegrees(thread.island->sharpEdgeDegrees);
++                thread.parameterizer->setGuides(thread.island->guides, thread.island->guideSettings, &thread.island->hardEdges);
++                thread.parameterizer->setTargetEdgeLength(thread.island->voxelSize);
+                 bool parameterizeSucceeded = true;
+                 try {
+                     parameterizeSucceeded = thread.parameterizer->parameterize();
+@@ -852,6 +882,7 @@
+                     thread.remesher->setProgressHandler(
+                         thread.autoRemesher->makeStageProgress(thread.islandIndex,
+                             islandParameterizeEnd, 1.0f, 1.0f));
++                    thread.remesher->setHeldCurves(&thread.island->heldCurves);
+                     if (!thread.remesher->extract()) {
+                         thread.remesher.reset();
+                     } else {
+diff -ruN base/src/AutoRemesher/autoremesher.h proto/src/AutoRemesher/autoremesher.h
+--- base/src/AutoRemesher/autoremesher.h	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/autoremesher.h	2026-12-23 15:36:45
+@@ -21,6 +21,7 @@
+  */
+ #ifndef AUTO_REMESHER_AUTO_REMESHER_H
+ #define AUTO_REMESHER_AUTO_REMESHER_H
++#include <AutoRemesher/Guides>
+ #include <AutoRemesher/Progress>
+ #include <AutoRemesher/Vector3>
+ #include <atomic>
+@@ -98,6 +99,12 @@
+         m_smoothNormalDegrees = degrees;
+     }
+ 
++    void setGuides(const std::vector<GuideStroke>& strokes, const GuideSettings& settings)
++    {
++        m_guides = strokes;
++        m_guideSettings = settings;
++    }
++
+     const std::vector<Vector3>& remeshedVertices()
+     {
+         return m_remeshedVertices;
+@@ -238,6 +245,8 @@
+     ModelType m_modelType = ModelType::Organic;
+     AutoRemesherProgressHandler m_progressHandler = nullptr;
+     void* m_tag = nullptr;
++    std::vector<GuideStroke> m_guides;
++    GuideSettings m_guideSettings;
+ 
+     static double calculateAverageEdgeLength(const std::vector<Vector3>& vertices,
+         const std::vector<std::vector<size_t>>& faces);
+@@ -254,6 +263,7 @@
+         double adaptivity,
+         double sharpEdgeDegrees,
+         double smoothNormalDegrees,
++        const GuideSettings* guideSettings,
+         size_t islandIndex,
+         DecimationStats* decimationStats,
+         std::atomic<long long>* adaptiveFieldTimeUs,
+diff -ruN base/src/AutoRemesher/framefield.cpp proto/src/AutoRemesher/framefield.cpp
+--- base/src/AutoRemesher/framefield.cpp	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/framefield.cpp	2026-12-23 15:36:45
+@@ -84,7 +84,7 @@
+ }
+ 
+ bool FrameField::create(const SurfaceMesh& mesh, double sharpEdgeDegrees,
+-    std::vector<Vector3>* field)
++    std::vector<Vector3>* field, const FaceGuides* guides, const GuideSettings* settings, const EdgeSet* hardEdges, const std::vector<double>* vertexLogSize)
+ {
+     if (nullptr == field || mesh.faceCount() == 0)
+         return false;
+@@ -101,7 +101,8 @@
+     for (size_t faceIndex = 0; faceIndex < faces; ++faceIndex)
+         for (size_t cornerIndex = 3 * faceIndex; cornerIndex < 3 * faceIndex + 3; ++cornerIndex) {
+             const size_t oppositeCornerIndex = mesh.oppositeCorner(cornerIndex);
+-            if (oppositeCornerIndex != SurfaceMesh::npos && std::fabs(mesh.normalAngle(cornerIndex)) <= sharpRadians)
++            const bool userHard = nullptr != hardEdges && 0 != hardEdges->count(edgeKey(mesh.cornerVertex(cornerIndex), mesh.cornerVertex(mesh.nextCorner(cornerIndex))));
++            if (!userHard && oppositeCornerIndex != SurfaceMesh::npos && std::fabs(mesh.normalAngle(cornerIndex)) <= sharpRadians)
+                 continue;
+             const double fieldAngle = kSymmetry * tangentAngle(mesh.edgeVector(cornerIndex), facetBases[faceIndex]);
+             periodic[2 * faceIndex] = std::cos(fieldAngle);
+@@ -109,6 +110,21 @@
+             locked[faceIndex] = 1;
+         }
+ 
++    const bool hasGuides = nullptr != guides && guides->direction.size() == faces;
++    std::vector<double> guidePeriodic(hasGuides ? 2 * faces : 0, 0.0);
++    if (hasGuides)
++        for (size_t faceIndex = 0; faceIndex < faces; ++faceIndex)
++            if (guides->weight[faceIndex] > 0.0) {
++                const double fieldAngle = kSymmetry * tangentAngle(guides->direction[faceIndex], facetBases[faceIndex]);
++                guidePeriodic[2 * faceIndex] = std::cos(fieldAngle);
++                guidePeriodic[2 * faceIndex + 1] = std::sin(fieldAngle);
++                if (guides->hard[faceIndex] && !locked[faceIndex]) {
++                    periodic[2 * faceIndex] = guidePeriodic[2 * faceIndex];
++                    periodic[2 * faceIndex + 1] = guidePeriodic[2 * faceIndex + 1];
++                    locked[faceIndex] = 1;
++                }
++            }
++
+     std::vector<std::array<double, 6>> vertexTensor(mesh.vertexCount());
+     tbb::parallel_for(tbb::blocked_range<size_t>(0, vertexTensor.size()), [&](const tbb::blocked_range<size_t>& range) {
+         for (size_t vertexIndex = range.begin(); vertexIndex != range.end(); ++vertexIndex)
+@@ -156,6 +172,9 @@
+     if (maximumCertainty > 0.0)
+         for (double& certaintyValue : certainty)
+             certaintyValue /= maximumCertainty;
++    if (hasGuides && nullptr != settings && settings->dampCurvature)
++        for (size_t faceIndex = 0; faceIndex < faces; ++faceIndex)
++            certainty[faceIndex] *= 1.0 - guides->falloff[faceIndex];
+ 
+     const auto normalizePeriodic = [&]() {
+         tbb::parallel_for(tbb::blocked_range<size_t>(0, faces), [&](const tbb::blocked_range<size_t>& range) {
+@@ -183,7 +202,16 @@
+         const size_t f = mesh.cornerFace(c), g = mesh.cornerFace(other);
+         if (f < g)
+             continue;
+-        const double transport = -kSymmetry * (tangentAngle(mesh.edgeVector(c), facetBases[g]) - tangentAngle(mesh.edgeVector(c), facetBases[f]));
++        double transport = -kSymmetry * (tangentAngle(mesh.edgeVector(c), facetBases[g]) - tangentAngle(mesh.edgeVector(c), facetBases[f]));
++        if (nullptr != vertexLogSize && vertexLogSize->size() == mesh.vertexCount()) {
++            const auto cotangent = [&](size_t corner) {
++                const Vector3 a = mesh.edgeVector(mesh.nextCorner(corner)), b = mesh.edgeVector(mesh.previousCorner(corner));
++                const double cross = Vector3::crossProduct(-a, b).length();
++                return cross > 1e-20 ? Vector3::dotProduct(-a, b) / cross : 0.0;
++            };
++            const double dual = std::max(-1.0, std::min(3.0, .5 * (cotangent(c) + cotangent(other))));
++            transport += kSymmetry * dual * ((*vertexLogSize)[mesh.cornerVertex(mesh.nextCorner(c))] - (*vertexLogSize)[mesh.cornerVertex(c)]);
++        }
+         const double co = std::cos(transport), si = std::sin(transport);
+         system.addEnergy({ { 2 * f, co }, { 2 * f + 1, si }, { 2 * g, -1.0 } }, 0.0);
+         system.addEnergy({ { 2 * f, -si }, { 2 * f + 1, co }, { 2 * g + 1, -1.0 } }, 0.0);
+@@ -197,6 +225,15 @@
+             const size_t rowV = system.addEnergy({ { 2 * f + 1, 1.0 } }, periodic[2 * f + 1], weight);
+             certaintyRows.push_back({ rowU, rowV });
+         }
++
++    // Unlike the certainty rows, the guide rows keep their right hand side for all
++    // five rounds: the loop below resets the certainty targets to the last solution.
++    if (hasGuides)
++        for (size_t f = 0; f < faces; ++f)
++            if (!locked[f] && guides->weight[f] > 0.0) {
++                system.addEnergy({ { 2 * f, 1.0 } }, guidePeriodic[2 * f], guides->weight[f]);
++                system.addEnergy({ { 2 * f + 1, 1.0 } }, guidePeriodic[2 * f + 1], guides->weight[f]);
++            }
+ 
+     std::vector<double> solved;
+     for (size_t iteration = 0; iteration < 5; ++iteration) {
+diff -ruN base/src/AutoRemesher/framefield.h proto/src/AutoRemesher/framefield.h
+--- base/src/AutoRemesher/framefield.h	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/framefield.h	2026-12-23 15:36:45
+@@ -22,6 +22,7 @@
+ #ifndef AUTO_REMESHER_FRAME_FIELD_H
+ #define AUTO_REMESHER_FRAME_FIELD_H
+ 
++#include <AutoRemesher/Guides>
+ #include <AutoRemesher/Vector3>
+ #include <cstddef>
+ #include <vector>
+@@ -33,7 +34,9 @@
+ class FrameField {
+ public:
+     static bool create(const SurfaceMesh& mesh, double sharpEdgeDegrees,
+-        std::vector<Vector3>* field);
++        std::vector<Vector3>* field, const FaceGuides* guides = nullptr,
++        const GuideSettings* settings = nullptr, const EdgeSet* hardEdges = nullptr,
++        const std::vector<double>* vertexLogSize = nullptr);
+ };
+ }
+ #endif
+diff -ruN base/src/AutoRemesher/guides.cpp proto/src/AutoRemesher/guides.cpp
+--- base/src/AutoRemesher/guides.cpp	1969-12-31 19:00:00
++++ proto/src/AutoRemesher/guides.cpp	2026-12-23 15:36:45
+@@ -0,0 +1,358 @@
++#include <AutoRemesher/Guides>
++#include <AutoRemesher/SurfaceMesh>
++#include <algorithm>
++#include <cmath>
++#include <iostream>
++#include <queue>
++namespace AutoRemesher {
++std::map<std::string, std::vector<Vector3>>* debugFields = nullptr;
++bool settingsSmooth = true;
++namespace {
++    // Ericson, Real-Time Collision Detection 5.1.5, also returning barycentric weights.
++    Vector3 closestOnTriangle(const Vector3& p, const Vector3& a, const Vector3& b, const Vector3& c, double* w)
++    {
++        const auto dot = [](const Vector3& x, const Vector3& y) { return Vector3::dotProduct(x, y); };
++        const auto out = [&](double x, double y, double z) { w[0] = x; w[1] = y; w[2] = z; return a * x + b * y + c * z; };
++        const Vector3 ab = b - a, ac = c - a, ap = p - a, bp = p - b, cp = p - c;
++        const double d1 = dot(ab, ap), d2 = dot(ac, ap), d3 = dot(ab, bp), d4 = dot(ac, bp), d5 = dot(ab, cp), d6 = dot(ac, cp);
++        if (d1 <= 0 && d2 <= 0) return out(1, 0, 0);
++        if (d3 >= 0 && d4 <= d3) return out(0, 1, 0);
++        const double vc = d1 * d4 - d3 * d2;
++        if (vc <= 0 && d1 >= 0 && d3 <= 0) return out(1 - d1 / (d1 - d3), d1 / (d1 - d3), 0);
++        if (d6 >= 0 && d5 <= d6) return out(0, 0, 1);
++        const double vb = d5 * d2 - d1 * d6;
++        if (vb <= 0 && d2 >= 0 && d6 <= 0) return out(1 - d2 / (d2 - d6), 0, d2 / (d2 - d6));
++        const double va = d3 * d6 - d5 * d4, k = (d4 - d3) + (d5 - d6);
++        if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) return out(0, 1 - (d4 - d3) / k, (d4 - d3) / k);
++        const double s = 1.0 / (va + vb + vc);
++        return out(1 - vb * s - vc * s, vb * s, vc * s);
++    }
++
++    size_t nearestFace(const SurfaceMesh& m, const Vector3& p, double* w)
++    {
++        size_t best = 0;
++        double bestDistance = 1e300;
++        for (size_t f = 0; f < m.faceCount(); ++f) {
++            double t[3];
++            const auto& tri = m.triangle(f);
++            const double d = (closestOnTriangle(p, m.position(tri[0]), m.position(tri[1]), m.position(tri[2]), t) - p).lengthSquared();
++            if (d < bestDistance) {
++                bestDistance = d;
++                best = f;
++                std::copy(t, t + 3, w);
++            }
++        }
++        return best;
++    }
++
++    void resampleStroke(const GuideStroke& s, double spacing, long window, std::vector<Vector3>* P, std::vector<Vector3>* T);
++
++    // Pen jitter is far below the quad size but dominates the tangent, so low-pass the
++    // stroke (default sigma ~ 1 quad edge): resample at h/4, binomial filter, repeat.
++    GuideStroke denoise(const GuideStroke& s, double h, int rounds = 2, int passes = 16)
++    {
++        GuideStroke out = s;
++        for (int round = 0; round < rounds; ++round) {
++            std::vector<Vector3> P, T;
++            resampleStroke(out, .25 * h, 1, &P, &T);
++            const long N = (long)P.size();
++            if (N < 5)
++                return out;
++            for (int k = 0; k < passes; ++k) {
++                std::vector<Vector3> next = P;
++                for (long i = 0; i < N; ++i) {
++                    if (!s.closed && (i == 0 || i == N - 1))
++                        continue;
++                    next[i] = P[i] * .5 + (P[(i + N - 1) % N] + P[(i + 1) % N]) * .25;
++                }
++                P.swap(next);
++            }
++            out.points = P;
++        }
++        return out;
++    }
++
++    // Uniform resampling; the tangent is a central difference over +-window samples.
++    void resampleStroke(const GuideStroke& s, double spacing, long window, std::vector<Vector3>* P, std::vector<Vector3>* T)
++    {
++        std::vector<Vector3> in = s.points;
++        if (s.closed && !in.empty())
++            in.push_back(in.front());
++        P->clear();
++        T->clear();
++        if (in.size() < 2)
++            return;
++        double total = 0;
++        for (size_t i = 0; i + 1 < in.size(); ++i)
++            total += (in[i + 1] - in[i]).length();
++        const size_t n = std::max<size_t>(2, (size_t)std::ceil(total / spacing)), count = s.closed ? n : n + 1;
++        double walked = 0;
++        size_t seg = 0;
++        for (size_t k = 0; k < count; ++k) {
++            const double at = total * k / n;
++            while (seg + 2 < in.size() && walked + (in[seg + 1] - in[seg]).length() < at) {
++                walked += (in[seg + 1] - in[seg]).length();
++                ++seg;
++            }
++            const double L = (in[seg + 1] - in[seg]).length(), t = L > 0 ? std::min(1.0, (at - walked) / L) : 0.0;
++            P->push_back(in[seg] * (1 - t) + in[seg + 1] * t);
++        }
++        const long N = (long)P->size();
++        for (long i = 0; i < N; ++i) {
++            long a = i - window, b = i + window;
++            if (s.closed) {
++                a = ((a % N) + N) % N;
++                b = b % N;
++            } else {
++                a = std::max(0l, a);
++                b = std::min(N - 1, b);
++            }
++            T->push_back(((*P)[b] - (*P)[a]).normalized());
++        }
++    }
++}
++
++void projectGuides(const SurfaceMesh& mesh, const std::vector<GuideStroke>& strokes, const GuideSettings& settings, FaceGuides* out)
++{
++    const size_t F = mesh.faceCount();
++    const double h = mesh.averageEdgeLength();
++    out->direction.assign(F, Vector3());
++    out->weight.assign(F, 0);
++    out->falloff.assign(F, 0);
++    out->hard.assign(F, 0);
++    std::vector<double> sx(F, 0), sy(F, 0); // 4-RoSy accumulators in the face's first-edge basis
++    for (const GuideStroke& s : strokes) {
++        std::vector<Vector3> P, T;
++        resampleStroke(settingsSmooth ? denoise(s, h) : s, .5 * h, 1, &P, &T);
++        if (P.empty())
++            continue;
++        const double radius = std::max(s.radius, h);
++        std::vector<Vector3> seedNormal(P.size());
++        std::queue<size_t> q;
++        std::vector<char> seen(F, 0);
++        for (size_t i = 0; i < P.size(); ++i) {
++            double w[3];
++            const size_t f = nearestFace(mesh, P[i], w);
++            seedNormal[i] = mesh.faceNormal(f);
++            if (!seen[f]) {
++                seen[f] = 1;
++                q.push(f);
++            }
++        }
++        // Flood over face adjacency, so a stroke cannot bleed through a thin wall onto the other side.
++        while (!q.empty()) {
++            const size_t f = q.front();
++            q.pop();
++            const auto& t = mesh.triangle(f);
++            const Vector3 c = (mesh.position(t[0]) + mesh.position(t[1]) + mesh.position(t[2])) / 3.0, n = mesh.faceNormal(f);
++            size_t owner = 0;
++            double nearest = 1e300;
++            for (size_t i = 0; i < P.size(); ++i) {
++                const double d = (P[i] - c).length();
++                if (d < nearest) {
++                    nearest = d;
++                    owner = i;
++                }
++            }
++            // Distance to the tangent line at the owner sample, except past the ends.
++            const Vector3 offset = c - P[owner];
++            const double along = Vector3::dotProduct(offset, T[owner]);
++            const bool atEnd = !s.closed && (owner == 0 || owner + 1 == P.size());
++            const double d = atEnd ? nearest : std::sqrt(std::max(0.0, offset.lengthSquared() - along * along));
++            if (d > radius || Vector3::dotProduct(n, seedNormal[owner]) < 0.0)
++                continue;
++            const double x = d / radius, fall = (1 - x * x) * (1 - x * x);
++            const Vector3 dir = T[owner] - n * Vector3::dotProduct(T[owner], n);
++            if (dir.length() > .2) {
++                const Vector3 e = mesh.edgeVector(3 * f).normalized(), p = Vector3::crossProduct(n, e);
++                const double a = 4 * std::atan2(Vector3::dotProduct(dir, p), Vector3::dotProduct(dir, e));
++                sx[f] += s.weight * fall * std::cos(a);
++                sy[f] += s.weight * fall * std::sin(a);
++                out->falloff[f] = std::max(out->falloff[f], fall);
++                if (settings.hardFactor > 0 && d < settings.hardFactor * h)
++                    out->hard[f] = 1;
++            }
++            for (size_t k = 3 * f; k < 3 * f + 3; ++k) {
++                const size_t g = mesh.adjacentFace(k);
++                if (g != SurfaceMesh::npos && !seen[g]) {
++                    seen[g] = 1;
++                    q.push(g);
++                }
++            }
++        }
++    }
++    for (size_t f = 0; f < F; ++f) {
++        // Strokes that disagree cancel in the sum, so a conflict lowers its own weight.
++        const double L = std::hypot(sx[f], sy[f]);
++        if (L <= 0)
++            continue;
++        const Vector3 n = mesh.faceNormal(f), e = mesh.edgeVector(3 * f).normalized(), p = Vector3::crossProduct(n, e);
++        const double a = .25 * std::atan2(sy[f], sx[f]);
++        out->direction[f] = e * std::cos(a) + p * std::sin(a);
++        out->weight[f] = L;
++    }
++}
++
++EdgeSet embedLoops(std::vector<Vector3>* vertices, const std::vector<std::vector<size_t>>& triangles, const std::vector<GuideStroke>& strokes)
++{
++    EdgeSet hard;
++    std::vector<Vector3>& V = *vertices;
++    std::vector<char> pinned(V.size(), 0);
++    for (const GuideStroke& s : strokes) {
++        if (s.kind != GuideStroke::Loop)
++            continue;
++        const SurfaceMesh mesh(V, triangles);
++        const double h = mesh.averageEdgeLength(), band = 1.2 * h;
++        std::vector<Vector3> P, T;
++        // Positions get a lighter filter than tangents: the full one shrinks small loops.
++        resampleStroke(settingsSmooth ? denoise(s, h, 1, 6) : s, .1 * h, 1, &P, &T);
++        if (P.size() < 4)
++            continue;
++        std::vector<double> D(V.size(), 1e300);
++        std::vector<size_t> where(V.size(), 0);
++        for (size_t v = 0; v < V.size(); ++v)
++            for (size_t i = 0; i < P.size(); ++i) {
++                const double d = (P[i] - V[v]).length();
++                if (d < D[v]) {
++                    D[v] = d;
++                    where[v] = i;
++                }
++            }
++        const auto usable = [&](size_t v) { return D[v] < band && !pinned[v]; };
++        const auto nearestVertex = [&](const Vector3& p) {
++            size_t best = 0;
++            double bestDistance = 1e300;
++            for (size_t v = 0; v < V.size(); ++v)
++                if (usable(v) && (V[v] - p).length() < bestDistance) {
++                    bestDistance = (V[v] - p).length();
++                    best = v;
++                }
++            return best;
++        };
++        // Way points every ~4 edges, joined by shortest edge paths that are pulled towards the stroke.
++        std::vector<size_t> way;
++        for (size_t i = 0; i < P.size(); i += 40)
++            way.push_back(nearestVertex(P[i]));
++        way.push_back(s.closed ? way.front() : nearestVertex(P.back()));
++        std::vector<size_t> path = { way[0] };
++        for (size_t k = 0; k + 1 < way.size(); ++k) {
++            typedef std::pair<double, size_t> Item;
++            std::map<size_t, double> cost;
++            std::map<size_t, size_t> from;
++            std::priority_queue<Item, std::vector<Item>, std::greater<Item>> q;
++            cost[way[k]] = 0;
++            q.push({ 0, way[k] });
++            while (!q.empty() && q.top().second != way[k + 1]) {
++                const Item x = q.top();
++                q.pop();
++                if (x.first > cost[x.second])
++                    continue;
++                for (const size_t c : mesh.cornersAroundVertex(x.second))
++                    for (const size_t u : { mesh.cornerVertex(mesh.nextCorner(c)), mesh.cornerVertex(mesh.previousCorner(c)) }) {
++                        if (!usable(u))
++                            continue;
++                        const double next = x.first + (V[u] - V[x.second]).length() * (1 + 4 * D[u] * D[u] / (h * h));
++                        if (!cost.count(u) || next < cost[u]) {
++                            cost[u] = next;
++                            from[u] = x.second;
++                            q.push({ next, u });
++                        }
++                    }
++            }
++            std::vector<size_t> part;
++            for (size_t at = way[k + 1]; at != way[k]; at = from[at]) {
++                if (!from.count(at)) {
++                    std::cerr << "Embedded loop: gap at way point " << k << std::endl;
++                    part.clear();
++                    break;
++                }
++                part.push_back(at);
++            }
++            path.insert(path.end(), part.rbegin(), part.rend());
++        }
++        if (s.closed && path.size() > 1 && path.front() == path.back())
++            path.pop_back();
++        const auto adjacent = [&](size_t a, size_t b) {
++            for (const size_t c : mesh.cornersAroundVertex(a))
++                if (mesh.cornerVertex(mesh.nextCorner(c)) == b || mesh.cornerVertex(mesh.previousCorner(c)) == b)
++                    return true;
++            return false;
++        };
++        // A triangle with two path edges would be flattened by the snap, so cut such corners.
++        for (bool changed = true; changed && path.size() > 4;) {
++            changed = false;
++            for (size_t i = 0; i < path.size() && !changed; ++i) {
++                if (!s.closed && i + 2 >= path.size())
++                    break;
++                const size_t j = (i + 1) % path.size(), k = (i + 2) % path.size();
++                if (path[i] == path[k]) {
++                    path.erase(path.begin() + std::max(j, k));
++                    path.erase(path.begin() + std::min(j, k));
++                    changed = true;
++                } else if (adjacent(path[i], path[k])) {
++                    path.erase(path.begin() + j);
++                    changed = true;
++                }
++            }
++        }
++        for (const size_t v : path) {
++            V[v] = P[where[v]];
++            pinned[v] = 1;
++        }
++        for (size_t i = 0; i + 1 < path.size() + (s.closed ? 1 : 0); ++i)
++            hard.insert(edgeKey(path[i], path[(i + 1) % path.size()]));
++        // Tangential relaxation of two rings around the path repairs triangles squeezed by the snap.
++        std::vector<char> ring(V.size(), 0);
++        for (const size_t v : path)
++            ring[v] = 1;
++        for (int r = 0; r < 2; ++r) {
++            std::vector<char> grown = ring;
++            for (size_t f = 0; f < mesh.faceCount(); ++f) {
++                const auto& t = mesh.triangle(f);
++                if (ring[t[0]] || ring[t[1]] || ring[t[2]])
++                    grown[t[0]] = grown[t[1]] = grown[t[2]] = 1;
++            }
++            ring.swap(grown);
++        }
++        for (int iteration = 0; iteration < 6; ++iteration) {
++            std::vector<Vector3> next = V;
++            for (size_t v = 0; v < V.size(); ++v) {
++                if (!ring[v] || pinned[v])
++                    continue;
++                Vector3 center, normal;
++                size_t count = 0;
++                bool boundary = false;
++                for (const size_t c : mesh.cornersAroundVertex(v)) {
++                    boundary = boundary || mesh.isBoundaryCorner(c) || mesh.isBoundaryCorner(mesh.previousCorner(c));
++                    const size_t a = mesh.cornerVertex(mesh.nextCorner(c)), b = mesh.cornerVertex(mesh.previousCorner(c));
++                    center += V[a];
++                    ++count;
++                    normal += Vector3::crossProduct(V[a] - V[v], V[b] - V[v]);
++                }
++                if (boundary || 0 == count)
++                    continue;
++                normal = normal.normalized();
++                const Vector3 d = center / (double)count - V[v];
++                next[v] = V[v] + (d - normal * Vector3::dotProduct(d, normal)) * .5;
++            }
++            V.swap(next);
++        }
++        std::cerr << "Embedded loop: " << path.size() << " vertices" << std::endl;
++    }
++    return hard;
++}
++
++std::vector<StrokeSample> traceStroke(const SurfaceMesh& mesh, const GuideStroke& s)
++{
++    std::vector<Vector3> P, T;
++    resampleStroke(settingsSmooth ? denoise(s, mesh.averageEdgeLength()) : s, .1 * mesh.averageEdgeLength(), 5, &P, &T);
++    std::vector<StrokeSample> out;
++    for (size_t i = 0; i < P.size(); ++i) {
++        StrokeSample x;
++        x.face = nearestFace(mesh, P[i], x.b);
++        x.tangent = T[i];
++        out.push_back(x);
++    }
++    return out;
++}
++}
+diff -ruN base/src/AutoRemesher/guides.h proto/src/AutoRemesher/guides.h
+--- base/src/AutoRemesher/guides.h	1969-12-31 19:00:00
++++ proto/src/AutoRemesher/guides.h	2026-12-23 15:36:45
+@@ -0,0 +1,50 @@
++#ifndef AUTO_REMESHER_GUIDES_H
++#define AUTO_REMESHER_GUIDES_H
++#include <AutoRemesher/Vector3>
++#include <cstddef>
++#include <functional>
++#include <map>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++namespace AutoRemesher {
++class SurfaceMesh;
++struct GuideStroke {
++    enum Kind { Flow, Loop };
++    Kind kind = Flow;
++    std::vector<Vector3> points;
++    bool closed = false;
++    double weight = 10.0;   // relative to one smoothness edge row (== 1)
++    double radius = 0.0;    // world units
++};
++struct GuideSettings {
++    double hardFactor = 0.75;     // faces whose centroid is within hardFactor*averageEdge of a stroke are locked (0 = never)
++    bool dampCurvature = true;    // certainty *= 1 - falloff
++    bool freezeSimplifier = true; // singularity cancellation may not repaint guided faces
++    bool anchorCurl = true;       // curl correction may not rotate guided faces
++    double coverBoost = 0.0;      // extra data weight of guided faces in the cover solve
++    int loopMode = 2;             // 0 = treat loops as flow, 1 = soft iso-line rows, 2 = embed edges + hard constraint
++    double loopWeight = 10.0;     // mode 1 only
++    bool curveSmoothing = true;   // extractor keeps vertices on embedded curves
++    bool conformalField = true;   // feed the painted size into the frame field connection
++    std::function<double(const Vector3&)> sizing; // edge length multiplier, empty = none
++};
++struct FaceGuides {
++    std::vector<Vector3> direction;
++    std::vector<double> weight, falloff;
++    std::vector<char> hard;
++    bool empty() const { return direction.empty(); }
++};
++typedef std::set<std::pair<size_t, size_t>> EdgeSet;
++inline std::pair<size_t, size_t> edgeKey(size_t a, size_t b) { return a < b ? std::make_pair(a, b) : std::make_pair(b, a); }
++void projectGuides(const SurfaceMesh& mesh, const std::vector<GuideStroke>& strokes, const GuideSettings& settings, FaceGuides* out);
++// Moves a vertex path of the working mesh onto every Loop stroke; returns the path edges.
++EdgeSet embedLoops(std::vector<Vector3>* vertices, const std::vector<std::vector<size_t>>& triangles,
++    const std::vector<GuideStroke>& strokes);
++struct StrokeSample { size_t face; double b[3]; Vector3 tangent; };
++std::vector<StrokeSample> traceStroke(const SurfaceMesh& mesh, const GuideStroke& stroke);
++extern bool settingsSmooth; // experiment switch
++extern std::map<std::string, std::vector<Vector3>>* debugFields;
++}
++#endif
+diff -ruN base/src/AutoRemesher/parameterizer.cpp proto/src/AutoRemesher/parameterizer.cpp
+--- base/src/AutoRemesher/parameterizer.cpp	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/parameterizer.cpp	2026-12-23 15:36:45
+@@ -362,13 +362,42 @@
+         return false;
+     }
+ 
++    FaceGuides guides;
++    double absoluteScale = 0.0;
++    std::vector<double> vertexLogSize;
++    if (nullptr != m_strokes && nullptr != m_settings && !m_strokes->empty())
++        projectGuides(topology, *m_strokes, *m_settings, &guides);
++    if (nullptr != m_settings && m_settings->sizing) {
++        // Same multiplier as the resampler, renormalized so the painted map moves the
++        // quad budget around instead of changing it.
++        double area = 0.0, density = 0.0;
++        for (size_t f = 0; f < topology.faceCount(); ++f) {
++            const auto& t = topology.triangle(f);
++            faceScalingField[f] *= m_settings->sizing((topology.position(t[0]) + topology.position(t[1]) + topology.position(t[2])) / 3.0);
++            const double a = Vector3::area(topology.position(t[0]), topology.position(t[1]), topology.position(t[2]));
++            area += a;
++            density += a / (faceScalingField[f] * faceScalingField[f]);
++        }
++        const double shift = std::sqrt(density / area);
++        for (double& value : faceScalingField)
++            value *= shift;
++        absoluteScale = m_scaling * m_targetEdgeLength;
++        if (m_settings->conformalField) {
++            vertexLogSize.resize(topology.vertexCount());
++            for (size_t v = 0; v < vertexLogSize.size(); ++v)
++                vertexLogSize[v] = std::log(m_settings->sizing(topology.position(v)));
++        }
++    }
++    const FaceGuides* activeGuides = guides.empty() ? nullptr : &guides;
++
+     report(0.03f, "Solving frame field");
+     // Topology, field, and quad cover form the complete active path.
+     std::vector<Vector3> field;
+     if (nullptr != m_triangleFieldVectors) {
+         field = *m_triangleFieldVectors;
+     } else if (!FrameField::create(topology, m_sharpEdgeDegrees,
+-                   &field)) {
++                   &field, activeGuides, m_settings, m_hardEdges,
++                   vertexLogSize.empty() ? nullptr : &vertexLogSize)) {
+         std::cerr << "Frame field solve failed" << std::endl;
+         return false;
+     }
+@@ -377,7 +406,23 @@
+         return false;
+     }
+ 
++    if (nullptr != debugFields)
++        (*debugFields)["1_frame"] = field;
+     SingularitySimplifier simplifier(topology, &field);
++    std::vector<char> frozen(topology.faceCount(), 0);
++    if (nullptr != m_settings && m_settings->freezeSimplifier) {
++        if (nullptr != activeGuides)
++            for (size_t f = 0; f < frozen.size(); ++f)
++                frozen[f] = guides.hard[f] || guides.falloff[f] > .25;
++        if (!vertexLogSize.empty())
++            for (size_t f = 0; f < frozen.size(); ++f) {
++                const auto& t = topology.triangle(f);
++                const double a = vertexLogSize[t[0]], b = vertexLogSize[t[1]], d = vertexLogSize[t[2]];
++                if (std::max(a, std::max(b, d)) - std::min(a, std::min(b, d)) > .02)
++                    frozen[f] = 1;
++            }
++        simplifier.setFrozenFaces(&frozen);
++    }
+     if (m_singularitySimplification) {
+         report(0.17f, "Simplifying singularities");
+         simplifier.setSharpEdgeDegrees(m_sharpEdgeDegrees);
+@@ -385,6 +430,8 @@
+         simplifier.simplify();
+     }
+ 
++    if (nullptr != debugFields)
++        (*debugFields)["2_simplified"] = field;
+     //faceScalingField = computeConformalScaling(topology, simplifier.vertexCharges(),
+     //    faceScalingField, std::max(1e-4, .05 * m_adaptivity));
+ 
+@@ -407,7 +454,8 @@
+     if (!QuadParameterizer::parameterize(*m_vertices, *m_triangles,
+             &field, m_scaling, m_sharpEdgeDegrees, &cover,
+             &faceScalingField, &faceScalingU, &faceScalingV,
+-            coverProgress ? &coverProgress : nullptr)) {
++            coverProgress ? &coverProgress : nullptr,
++            activeGuides, m_settings, m_hardEdges, m_strokes, absoluteScale)) {
+         std::cerr << "Quad cover solve failed" << std::endl;
+         return false;
+     }
+diff -ruN base/src/AutoRemesher/parameterizer.h proto/src/AutoRemesher/parameterizer.h
+--- base/src/AutoRemesher/parameterizer.h	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/parameterizer.h	2026-12-23 15:36:45
+@@ -19,6 +19,7 @@
+  */
+ #ifndef AUTO_REMESHER_PARAMETERIZER_H
+ #define AUTO_REMESHER_PARAMETERIZER_H
++#include <AutoRemesher/Guides>
+ #include <AutoRemesher/Progress>
+ #include <AutoRemesher/Vector2>
+ #include <AutoRemesher/Vector3>
+@@ -95,6 +96,14 @@
+         m_progressHandler = std::move(progressHandler);
+     }
+ 
++    void setGuides(const std::vector<GuideStroke>* strokes, const GuideSettings* settings, const EdgeSet* hardEdges)
++    {
++        m_strokes = strokes;
++        m_settings = settings;
++        m_hardEdges = hardEdges;
++    }
++    void setTargetEdgeLength(double length) { m_targetEdgeLength = length; }
++
+     bool parameterize();
+ 
+ private:
+@@ -113,6 +122,10 @@
+     bool m_singularitySimplification = true;
+     size_t m_maximumSingularityPairDistance = 6;
+     ProgressHandler m_progressHandler;
++    const std::vector<GuideStroke>* m_strokes = nullptr;
++    const GuideSettings* m_settings = nullptr;
++    const EdgeSet* m_hardEdges = nullptr;
++    double m_targetEdgeLength = 0.0;
+ 
+     std::vector<double> computeFaceScalingField(const std::vector<Vector3>& vertices,
+         const std::vector<std::vector<size_t>>& triangles,
+diff -ruN base/src/AutoRemesher/quadextractor.cpp proto/src/AutoRemesher/quadextractor.cpp
+--- base/src/AutoRemesher/quadextractor.cpp	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/quadextractor.cpp	2026-12-23 15:36:45
+@@ -1635,6 +1635,27 @@
+         return false;
+     };
+ 
++    std::vector<char> held(m_remeshedVertices.size(), 0);
++    const auto toCurve = [&](const Vector3& p) {
++        Vector3 best = p;
++        double bestDistance = std::numeric_limits<double>::max();
++        for (const auto& segment : *m_heldCurves) {
++            const Vector3 d = segment.second - segment.first;
++            const double t = std::max(0.0, std::min(1.0, Vector3::dotProduct(p - segment.first, d) / std::max(1e-300, d.lengthSquared())));
++            const Vector3 q = segment.first + d * t;
++            if ((q - p).lengthSquared() < bestDistance) {
++                bestDistance = (q - p).lengthSquared();
++                best = q;
++            }
++        }
++        return best;
++    };
++    if (nullptr != m_heldCurves && !m_heldCurves->empty())
++        tbb::parallel_for(tbb::blocked_range<size_t>(0, held.size()), [&](const tbb::blocked_range<size_t>& range) {
++            for (size_t i = range.begin(); i != range.end(); ++i)
++                held[i] = (toCurve(m_remeshedVertices[i]) - m_remeshedVertices[i]).length() < 1e-3 * averageEdgeLength;
++        });
++
+     // Both passes below already read one buffer and write another, and the
+     // projection only reads the bounding box tree, so each vertex is independent
+     // and the parallel result is the same as the serial one.
+@@ -1647,9 +1668,13 @@
+                     if (locked[i] || neighbors[i].empty())
+                         continue;
+                     Vector3 center;
++                    size_t used = 0;
+                     for (const auto& neighbor : neighbors[i])
+-                        center += m_remeshedVertices[neighbor];
+-                    center /= (double)neighbors[i].size();
++                        if (!held[i] || held[neighbor])
++                            center += m_remeshedVertices[neighbor], ++used;
++                    if (0 == used || (held[i] && used != 2))
++                        continue;
++                    center /= (double)used;
+                     smoothedVertices[i] = m_remeshedVertices[i] + smoothFactor * (center - m_remeshedVertices[i]);
+                 }
+             });
+@@ -1659,7 +1684,9 @@
+                     if (locked[i] || neighbors[i].empty())
+                         continue;
+                     Vector3 projected;
+-                    if (projectToTargetMesh(smoothedVertices[i], &projected))
++                    if (held[i])
++                        smoothedVertices[i] = toCurve(smoothedVertices[i]);
++                    else if (projectToTargetMesh(smoothedVertices[i], &projected))
+                         smoothedVertices[i] = projected;
+                 }
+             });
+diff -ruN base/src/AutoRemesher/quadextractor.h proto/src/AutoRemesher/quadextractor.h
+--- base/src/AutoRemesher/quadextractor.h	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/quadextractor.h	2026-12-23 15:36:45
+@@ -81,6 +81,9 @@
+         return m_extractedConnectionMoved;
+     }
+ 
++    // Vertices that start on one of these segments only slide along them while smoothing.
++    void setHeldCurves(const std::vector<std::pair<Vector3, Vector3>>* curves) { m_heldCurves = curves; }
++
+     bool extract();
+ 
+ private:
+@@ -102,6 +105,7 @@
+     const std::vector<std::vector<Vector2>>* m_originalTriangleUvs = nullptr;
+     const std::vector<size_t>* m_singularVertices = nullptr;
+     ProgressHandler m_progressHandler;
++    const std::vector<std::pair<Vector3, Vector3>>* m_heldCurves = nullptr;
+     std::map<std::pair<size_t, size_t>, ConnectionInfo> m_connectionInfos;
+     std::set<std::pair<size_t, size_t>> m_addedConnections;
+     std::set<std::pair<size_t, size_t>> m_halfEdges;
+diff -ruN base/src/AutoRemesher/quadparameterizer.cpp proto/src/AutoRemesher/quadparameterizer.cpp
+--- base/src/AutoRemesher/quadparameterizer.cpp	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/quadparameterizer.cpp	2026-12-23 15:36:45
+@@ -78,9 +78,10 @@
+         ConstraintU = 1,
+         ConstraintV = 2 };
+     int edgeConstraint(const SurfaceMesh& mesh, size_t c, const std::vector<Vector3>& field,
+-        const std::vector<Vector3>& normals, double hardEdgeDegrees)
++        const std::vector<Vector3>& normals, double hardEdgeDegrees, const EdgeSet* hardEdges)
+     {
+-        if (mesh.oppositeCorner(c) != SurfaceMesh::npos && std::fabs(mesh.normalAngle(c)) * 180.0 / M_PI < hardEdgeDegrees)
++        const bool userHard = nullptr != hardEdges && 0 != hardEdges->count(edgeKey(mesh.cornerVertex(c), mesh.cornerVertex(mesh.nextCorner(c))));
++        if (!userHard && mesh.oppositeCorner(c) != SurfaceMesh::npos && std::fabs(mesh.normalAngle(c)) * 180.0 / M_PI < hardEdgeDegrees)
+             return ConstraintNone;
+         const size_t f = mesh.cornerFace(c);
+         const Vector3 edge = unit(mesh.edgeVector(c), Vector3(1, 0, 0));
+@@ -104,6 +105,9 @@
+         const std::vector<double>& scalingV;
+         const std::vector<double>* faceScaling;
+         double scale;
++        const FaceGuides* guides;
++        const GuideSettings* settings;
++        const std::vector<GuideStroke>* strokes;
+     };
+ 
+     void initializeFieldAndNormals(const SurfaceMesh& mesh, const std::vector<Vector3>* guidance,
+@@ -232,13 +236,13 @@
+     }
+ 
+     std::vector<signed char> computeCornerConstraints(const SurfaceMesh& mesh,
+-        const std::vector<Vector3>& field, const std::vector<Vector3>& normals, double hardEdgeDegrees)
++        const std::vector<Vector3>& field, const std::vector<Vector3>& normals, double hardEdgeDegrees, const EdgeSet* hardEdges)
+     {
+         const size_t corners = mesh.cornerCount();
+         std::vector<signed char> cornerConstraints(corners, ConstraintNone);
+         tbb::parallel_for(tbb::blocked_range<size_t>(0, corners), [&](const tbb::blocked_range<size_t>& range) {
+             for (size_t c = range.begin(); c != range.end(); ++c)
+-                cornerConstraints[c] = static_cast<signed char>(edgeConstraint(mesh, c, field, normals, hardEdgeDegrees));
++                cornerConstraints[c] = static_cast<signed char>(edgeConstraint(mesh, c, field, normals, hardEdgeDegrees, hardEdges));
+         });
+         return cornerConstraints;
+     }
+@@ -268,7 +272,7 @@
+         const std::vector<int>& rotation, const std::vector<signed char>& cornerConstraints,
+         const std::vector<double>* faceScaling, double scale, double regularization,
+         std::vector<double>* scalingU, std::vector<double>* scalingV,
+-        std::vector<Vector3>* field)
++        std::vector<Vector3>* field, const FaceGuides* guides, const GuideSettings* settings)
+     {
+         const size_t faceCount = mesh.faceCount();
+         const bool hasFaceScaling = faceScaling && faceScaling->size() == faceCount;
+@@ -286,6 +290,7 @@
+         for (size_t c = 0; c < mesh.cornerCount(); ++c)
+             if (cornerConstraints[c] != ConstraintNone)
+                 anchored[mesh.cornerFace(c)] = 1;
++        const bool guided = nullptr != guides && guides->weight.size() == faceCount && nullptr != settings && settings->anchorCurl;
+ 
+         const auto request = [&](size_t corner, size_t face, double* constant,
+                                  double* turnGradient, double* alongGradient, double* acrossGradient) {
+@@ -335,7 +340,7 @@
+             if (anchored[f])
+                 system.addConstraint({ { 3 * f, 1.0 } }, 0.0);
+             else
+-                system.addEnergy({ { 3 * f, 1.0 } }, 0.0, regularization);
++                system.addEnergy({ { 3 * f, 1.0 } }, 0.0, regularization + (guided ? guides->weight[f] : 0.0));
+             system.addEnergy({ { 3 * f + 1, 1.0 } }, 0.0, regularization);
+             system.addEnergy({ { 3 * f + 2, 1.0 } }, 0.0, regularization);
+         }
+@@ -459,7 +464,9 @@
+         const double scale = ctx.scale;
+         const size_t corners = mesh.cornerCount();
+         const size_t uvVariables = 2 * corners;
+-        const size_t variables = 2 * uvVariables;
++        const size_t strokeCount = nullptr != ctx.strokes && nullptr != ctx.settings && 1 == ctx.settings->loopMode ? ctx.strokes->size() : 0;
++        const size_t strokeVariables = 2 * uvVariables;
++        const size_t variables = strokeVariables + strokeCount;
+         const auto report = [progressHandler](float fraction, const char* name) {
+             if (nullptr != progressHandler && *progressHandler)
+                 (*progressHandler)(fraction, name);
+@@ -480,11 +487,54 @@
+             for (size_t l = 0; l < 3; ++l) {
+                 size_t c = 3 * f + l, n = mesh.nextCorner(c);
+                 Vector3 e = mesh.edgeVector(c);
+-                const double weight = su * sv;
++                const double weight = su * sv * (nullptr != ctx.guides && nullptr != ctx.settings && f < ctx.guides->falloff.size() ? 1.0 + ctx.settings->coverBoost * ctx.guides->falloff[f] : 1.0);
+                 s.addEnergy(2 * n, 1, 2 * c, -1, Vector3::dotProduct(u, e) / su, weight);
+                 s.addEnergy(2 * n + 1, 1, 2 * c + 1, -1, Vector3::dotProduct(v, e) / sv, weight);
+             }
+         }
++        // Soft iso-line rows: the stroke is asked to sit on the integer line K, one
++        // integer unknown per stroke, carried from face to face by the transitions.
++        for (size_t k = 0; k < strokeCount; ++k) {
++            const GuideStroke& stroke = (*ctx.strokes)[k];
++            if (stroke.kind != GuideStroke::Loop)
++                continue;
++            s.setVariablePeriod(strokeVariables + k, 1);
++            const std::vector<StrokeSample> samples = traceStroke(mesh, stroke);
++            if (samples.empty())
++                continue;
++            const auto alongU = [&](size_t f, const Vector3& t) { return std::fabs(Vector3::dotProduct(t, field[f])) > std::fabs(Vector3::dotProduct(t, unit(Vector3::crossProduct(normals[f], field[f]), t))); };
++            size_t face = samples[0].face;
++            int coord = alongU(face, samples[0].tangent) ? 1 : 0;
++            double sign = 1.0;
++            std::vector<std::pair<size_t, double>> offset; // value on the stroke = sign * K + sum offset
++            size_t breaks = 0, rows = 0;
++            for (const StrokeSample& sample : samples) {
++                if (sample.face != face) {
++                    // shortest face path (usually one step) from the previous sample's face
++                    std::vector<size_t> through(mesh.faceCount(), SurfaceMesh::npos); std::queue<size_t> q; q.push(face); size_t visited = 0; through[face] = 0;
++                    while (!q.empty() && sample.face != q.front() && ++visited < 400) { const size_t f = q.front(); q.pop();
++                        for (size_t c = 3 * f; c < 3 * f + 3; ++c) { const size_t g = mesh.adjacentFace(c); if (g != SurfaceMesh::npos && through[g] == SurfaceMesh::npos) { through[g] = c; q.push(g); } } }
++                    if (through[sample.face] == SurfaceMesh::npos) { ++breaks; continue; }
++                    std::vector<size_t> steps; for (size_t f = sample.face; f != face; f = mesh.cornerFace(through[f])) steps.push_back(through[f]);
++                    for (auto it = steps.rbegin(); it != steps.rend(); ++it) {
++                        const size_t c = *it, tc = uvVariables + 2 * c + coord; const int r = (rotation[c] % 4 + 4) % 4;
++                        // here(coord) = flip * there(coord') + t  =>  there = flip * (here - t)
++                        double flip = 1.0; int next = coord;
++                        if (r == 1) { next = 1 - coord; flip = coord == 0 ? 1.0 : -1.0; } else if (r == 2) flip = -1.0; else if (r == 3) { next = 1 - coord; flip = coord == 0 ? -1.0 : 1.0; }
++                        if (seam[c]) offset.push_back({ tc, -1.0 });
++                        for (auto& o : offset) o.second *= flip;
++                        sign *= flip; coord = next;
++                    }
++                    face = sample.face;
++                }
++                std::vector<std::pair<size_t, double>> row;
++                for (size_t l = 0; l < 3; ++l) if (sample.b[l] > 1e-9) row.push_back({ 2 * (3 * face + l) + coord, sample.b[l] });
++                row.push_back({ strokeVariables + k, -sign });
++                for (const auto& o : offset) row.push_back({ o.first, -o.second });
++                s.addEnergy(row, 0.0, ctx.settings->loopWeight * scale * scale); ++rows;
++            }
++            std::cerr << "Soft iso-line " << k << ": " << rows << " rows, " << breaks << " breaks" << std::endl;
++        }
+         s.addConstraint(0, 1);
+         s.addConstraint(1, 1);
+         size_t hardCoordinateCount = 0;
+@@ -647,7 +697,8 @@
+     const std::vector<double>* faceScaling,
+     const std::vector<double>* faceScalingU,
+     const std::vector<double>* faceScalingV,
+-    const ProgressHandler* progressHandler)
++    const ProgressHandler* progressHandler, const FaceGuides* guides, const GuideSettings* settings,
++    const EdgeSet* hardEdges, const std::vector<GuideStroke>* strokes, double absoluteScale)
+ {
+     const auto report = [progressHandler](float fraction, const char* name) {
+         if (nullptr != progressHandler && *progressHandler)
+@@ -662,7 +713,7 @@
+         return false;
+     const size_t corners = mesh.cornerCount();
+     const size_t uvVariables = 2 * corners;
+-    const double scale = std::max(1e-12, scaling * mesh.averageEdgeLength());
++    const double scale = absoluteScale > 0.0 ? absoluteScale : std::max(1e-12, scaling * mesh.averageEdgeLength());
+ 
+     std::vector<Vector3> normals;
+     initializeFieldAndNormals(mesh, guidance, &normals, &result->field);
+@@ -685,17 +736,19 @@
+     const std::vector<int> rotation = computeCornerRotations(mesh, result->field, normals);
+     result->cornerRotations = rotation;
+     const std::vector<signed char> cornerConstraints = computeCornerConstraints(mesh, result->field,
+-        normals, hardEdgeDegrees);
++        normals, hardEdgeDegrees, hardEdges);
+     if (trackDirectionalScale)
+         applyDirectionalSwaps(mesh, fieldBeforeBrush, result->field, normals,
+             &activeScalingU, &activeScalingV);
+     report(0.20f, "Correcting field curl");
+     applyCurlCorrection(mesh, normals, rotation, cornerConstraints,
+-        faceScaling, scale, 1e-4, &activeScalingU, &activeScalingV, &result->field);
++        faceScaling, scale, 1e-4, &activeScalingU, &activeScalingV, &result->field, guides, settings);
++    if (nullptr != debugFields)
++        (*debugFields)["3_curl"] = result->field;
+     const std::vector<char> seam = computeSeam(mesh, rotation);
+ 
+     const CoverContext ctx { mesh, result->field, normals, rotation, seam, cornerConstraints,
+-        activeScalingU, activeScalingV, faceScaling, scale };
++        activeScalingU, activeScalingV, faceScaling, scale, guides, settings, strokes };
+ 
+     // The cover solve reports on its own 0..1, so remap it into the tail of this
+     // function's range and keep the fractions monotonic end to end.
+diff -ruN base/src/AutoRemesher/quadparameterizer.h proto/src/AutoRemesher/quadparameterizer.h
+--- base/src/AutoRemesher/quadparameterizer.h	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/quadparameterizer.h	2026-12-23 15:36:45
+@@ -22,6 +22,7 @@
+ #ifndef AUTO_REMESHER_QUAD_PARAMETERIZER_H
+ #define AUTO_REMESHER_QUAD_PARAMETERIZER_H
+ 
++#include <AutoRemesher/Guides>
+ #include <AutoRemesher/Progress>
+ #include <AutoRemesher/Vector2>
+ #include <AutoRemesher/Vector3>
+@@ -47,7 +48,10 @@
+         const std::vector<double>* faceScalingV = nullptr,
+         // Reports 0..1 across the quad cover solve, which is the single longest
+         // step of the whole pipeline and would otherwise be one silent block.
+-        const ProgressHandler* progressHandler = nullptr);
++        const ProgressHandler* progressHandler = nullptr,
++        const FaceGuides* guides = nullptr, const GuideSettings* settings = nullptr,
++        const EdgeSet* hardEdges = nullptr, const std::vector<GuideStroke>* strokes = nullptr,
++        double absoluteScale = 0.0);
+ };
+ 
+ }
+diff -ruN base/src/AutoRemesher/singularitysimplifier.cpp proto/src/AutoRemesher/singularitysimplifier.cpp
+--- base/src/AutoRemesher/singularitysimplifier.cpp	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/singularitysimplifier.cpp	2026-12-23 15:36:45
+@@ -305,7 +305,7 @@
+         return false;
+     }
+     for (size_t f : region) {
+-        bool frozen = false;
++        bool frozen = nullptr != m_frozenFaces && f < m_frozenFaces->size() && (*m_frozenFaces)[f];
+         for (size_t c = 3 * f; c < 3 * f + 3; ++c) {
+             const size_t other = m_mesh.oppositeCorner(c);
+             if (m_sharpCorner[c] || other == SurfaceMesh::npos || !inRegion[m_mesh.cornerFace(other)]) {
+diff -ruN base/src/AutoRemesher/singularitysimplifier.h proto/src/AutoRemesher/singularitysimplifier.h
+--- base/src/AutoRemesher/singularitysimplifier.h	2026-12-23 15:15:46
++++ proto/src/AutoRemesher/singularitysimplifier.h	2026-12-23 15:36:45
+@@ -34,6 +34,7 @@
+         std::vector<Vector3>* faceField);
+     void setMaximumPairDistance(size_t hops) { m_maximumPairDistance = hops; }
+     void setSharpEdgeDegrees(double degrees) { m_sharpEdgeDegrees = degrees; }
++    void setFrozenFaces(const std::vector<char>* faces) { m_frozenFaces = faces; }
+     void simplify();
+     std::vector<int> vertexCharges() const;
+     size_t singularityCount() const;
+@@ -44,6 +45,7 @@
+ private:
+     const SurfaceMesh& m_mesh;
+     std::vector<Vector3>* m_field;
++    const std::vector<char>* m_frozenFaces = nullptr;
+     size_t m_maximumPairDistance = 6, m_maximumRounds = 4, m_regionMargin = 6;
+     double m_sharpEdgeDegrees = 90.0;
+     size_t m_singularityCountBefore = 0, m_singularityCountAfter = 0, m_cancelledPairCount = 0;

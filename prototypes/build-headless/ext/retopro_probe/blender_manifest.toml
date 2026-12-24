@@ -1,0 +1,10 @@
+schema_version = "1.0.0"
+id = "retopro_probe"
+version = "0.0.1"
+name = "Probe"
+tagline = "Packaging probe"
+maintainer = "Probe"
+type = "add-on"
+blender_version_min = "5.0.0"
+license = ["SPDX:MIT"]
+platforms = ["macos-arm64"]

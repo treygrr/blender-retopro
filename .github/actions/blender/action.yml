@@ -1,0 +1,34 @@
+name: Blender
+description: Fetch Blender for Linux, check it, and put its path into the environment variable BLENDER
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: "5.3.1"
+        # From blender-5.3.1.sha256 in the same folder of the download site. Change it together with VERSION.
+        SHA256: 32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe
+      run: |
+        set -euo pipefail
+        sudo apt-get update -q
+        # Libraries that Blender wants even without a window.
+        sudo apt-get install -yq --no-install-recommends \
+          libegl1 libgl1 libice6 libsm6 libxfixes3 libxi6 libxkbcommon0 libxrender1 libxxf86vm1
+        file="blender-$VERSION-linux-x64.tar.xz"
+        cd "$RUNNER_TEMP"
+        # Mirrors first: the main site often answers scripts with a page that asks for a browser.
+        for site in https://mirrors.dotsrc.org/blender https://ftp.nluug.nl/pub/graphics/blender \
+                    https://mirror.clarkson.edu/blender https://download.blender.org; do
+          if curl -fsSL --retry 2 --connect-timeout 20 -o "$file" "$site/release/Blender${VERSION%.*}/$file" &&
+             echo "$SHA256  $file" | sha256sum --check --status; then
+            break
+          fi
+          echo "No usable $file at $site"
+          rm -f "$file"
+        done
+        [ -f "$file" ]
+        mkdir blender
+        tar -xf "$file" -C blender --strip-components=1
+        rm "$file"
+        blender/blender --version
+        echo "BLENDER=$RUNNER_TEMP/blender/blender" >> "$GITHUB_ENV"
